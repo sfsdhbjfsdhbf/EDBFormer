@@ -1,0 +1,535 @@
+import csv
+import gc
+import os
+
+import numpy as np
+import torch
+from absl import flags, app
+from torchvision import datasets, transforms
+from diffusers import  DDIMPipeline,DDIMScheduler, UNet2DModel
+import utils
+from losses import loss_map
+from model.discriminator import Discriminator
+from model.EDBFormer_Encoder_Decoder_DCT import EncoderDecoder
+from model.generator import Generator
+from model.necst import NECST
+from noise_layers.blur import Blur
+from noise_layers.crop import Crop
+from noise_layers.cropout import Cropout
+# from noise_layers.jpeg_compression import JpegCompression
+from noise_layers.dropout import Dropout
+from noise_layers.gaussian_noise import Gaussian_Noise
+from noise_layers.hue import Hue
+from noise_layers.identity import Identity
+from noise_layers.jpeg import JPEG
+from noise_layers.noiser import Noiser
+from noise_layers.resize import Resize
+from noise_layers.sat import Sat
+from model.DiffusionAdv import DenoisedDiffusers
+###########################
+
+FLAGS = flags.FLAGS
+flags.DEFINE_string('name', 'exp', 'experiments name')
+flags.DEFINE_string('resume', None, 'resume from checkpoint')
+flags.DEFINE_string('resume_pretrain', None, 'resume from pretrain checkpoint')
+flags.DEFINE_string('resume_identity', None, 'resume from identity checkpoint')
+flags.DEFINE_string('dataset', '/home/wh/ywy/dataset/randomcoco10000', 'Dataset used')
+flags.DEFINE_string('out_dir', "output/", "Folder output sample_image")
+flags.DEFINE_integer('image_size', 128, "size of the images generated")
+flags.DEFINE_integer('batch_size', 32, "size of batch")
+flags.DEFINE_integer('nc', 3, "Channel Dimension of image")
+flags.DEFINE_integer('seed', 1, "random seed")
+flags.DEFINE_bool('cuda', True, 'Flag using GPU')
+flags.DEFINE_integer('pretrain_iter', 5000, 'iterations of HiDDeN identity pretrain')
+flags.DEFINE_integer('eval_every', 500, "validation bit error with every this epoch ")
+flags.DEFINE_integer('print_every', 50, "print training information with every this epoch")
+flags.DEFINE_integer('save_every', 50, "saving checkpoint with every this epoch")
+flags.DEFINE_integer('redundant_length', 120, "length of redundant message")
+flags.DEFINE_integer('message_length', 30, "length of message")
+flags.DEFINE_integer('iter', 1000000, "number of iterations model trained")
+
+### NECST ###
+flags.DEFINE_integer('necst_iter', 20000, "number of iterations necst trained")
+### Decoder ###
+flags.DEFINE_integer('decoder_channels', 64, "number of channels of decoder")
+flags.DEFINE_integer('decoder_blocks', 7, "number of blocks of decoder")
+### Encoder ###
+flags.DEFINE_integer('encoder_channels', 64, "number of channels of encoder")
+flags.DEFINE_integer('encoder_blocks', 4, "number of blocks of encoder")
+### Discriminator ###
+flags.DEFINE_integer('discriminator_channels', 64, "number of channels of discriminator")
+flags.DEFINE_integer('discriminator_blocks', 3, "number of blocks of discriminator")
+flags.DEFINE_enum('loss', 'ns', loss_map.keys(), "loss function")
+### Generator ###
+flags.DEFINE_integer('n_gen', 5, "number of generator train per iterations")
+
+
+
+
+
+
+
+import math
+from statistics import mean
+def computePSNR(origin,pred):
+    origin = (origin.cpu().detach().numpy().squeeze() + 1.) / 2. * 255.
+    np.clip(origin, 0, 255)
+
+    pred = (pred.cpu().detach().numpy().squeeze() + 1.) / 2. * 255.
+    np.clip(pred, 0, 255)
+
+    origin = np.array(origin)
+    origin = origin.astype(np.float32)
+    pred = np.array(pred)
+    pred = pred.astype(np.float32)
+    mse = np.mean((origin/1.0 - pred/1.0) ** 2 )
+    ans = None
+    if mse < 1.0e-10:
+        ans = 100
+    else:
+        ans = 10 * math.log10(255.0**2/mse)
+    return ans * 0.01
+
+def computePSNRForMultiFrame(origin,pred):
+    anses = []
+    for i in range(origin.shape[0]):
+        anses.append(computePSNR(origin[i],pred[i]))
+    return mean(anses)
+
+
+
+
+
+def train():
+    device = torch.device('cuda:0' if FLAGS.cuda and torch.cuda.is_available() else 'cpu')
+    print("device_name :", torch.cuda.get_device_name(0)) if torch.cuda.is_available() else print("using CPU")
+
+    data_transforms = {
+        'train': transforms.Compose([
+            transforms.Resize(size=(FLAGS.image_size , FLAGS.image_size )),
+            transforms.RandomHorizontalFlip(),
+            #transforms.RandomVerticalFlip(),
+            #transforms.RandomRotation(5),
+            #transforms.RandomCrop(size=(FLAGS.image_size, FLAGS.image_size)),
+            transforms.ToTensor(),
+            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
+        ]),
+        'test': transforms.Compose([
+            transforms.Resize(size=(FLAGS.image_size, FLAGS.image_size)),
+            transforms.ToTensor(),
+            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
+        ])
+    }
+
+    train_images = datasets.ImageFolder(FLAGS.dataset + "/train", data_transforms['train'])
+    train_loader = torch.utils.data.DataLoader(train_images, batch_size=FLAGS.batch_size, shuffle=True,
+                                               num_workers=4,drop_last=True)
+
+    validation_images = datasets.ImageFolder(FLAGS.dataset + "/val", data_transforms['test'])
+    validation_loader = torch.utils.data.DataLoader(validation_images, batch_size=FLAGS.batch_size,
+                                                    shuffle=True, num_workers=4,drop_last=True)
+
+    file_count = len(train_loader.dataset)
+    if file_count % FLAGS.batch_size == 0:
+        FLAGS.print_every = file_count // FLAGS.batch_size
+    else:
+        FLAGS.print_every = file_count // FLAGS.batch_size + 1
+
+    FLAGS.save_every = FLAGS.print_every * FLAGS.save_every
+    FLAGS.eval_every = FLAGS.print_every
+    print("training file_count:", file_count)
+    print("Print information every {} step".format(FLAGS.print_every))
+
+    looper = utils.infiniteloop(train_loader, FLAGS.message_length, device)
+
+    ### Model ###
+    net_Encdec = EncoderDecoder(FLAGS).to(device)
+    net_Dis = Discriminator(FLAGS).to(device)
+    # 初始化diffusion
+
+    DiffusionAdv = DenoisedDiffusers(rescale=100).to(device)
+    optim_diffusion =torch.optim.Adam( list(DiffusionAdv.model.parameters()) + [DiffusionAdv.noise_weight],lr=1e-4)
+
+    # 将模型和调度器传入 DDPMPipeline
+
+
+    net_Necst = NECST(FLAGS, device).to(device)
+    noiser = Noiser(device)
+
+    ### Optimizer ###
+    optim_EncDec = torch.optim.Adam(net_Encdec.parameters())
+    optim_Dis = torch.optim.Adam(net_Dis.parameters())
+
+    #定义对抗样本相关参数
+    adv_iter = 5
+    eps = 16
+    alpha = 2
+    t = 3
+    ## Loading checkpoint ##
+    if FLAGS.resume:
+        checkpoint = torch.load(FLAGS.resume)
+        net_Encdec.load_state_dict(checkpoint['enc-dec-model'])
+        optim_EncDec.load_state_dict(checkpoint['enc-dec-optim'])
+        net_Dis.load_state_dict(checkpoint['discrim-model'])
+        optim_Dis.load_state_dict(checkpoint['discrim-optim'])
+        net_Necst.load_state_dict(checkpoint['necst'])
+        start = int(checkpoint['iter']) + 1
+        epoch = int(checkpoint['epoch']) + 1
+        FLAGS.out_dir = FLAGS.resume.split("checkpoint")[0]
+        print("Loaded checkpoint from iter:{} / Epoch:{} in dir{}".format(start, epoch, FLAGS.out_dir))
+        del checkpoint
+
+    elif FLAGS.resume_pretrain:
+        start = 1
+        epoch = 0
+        checkpoint = torch.load(FLAGS.resume_pretrain)
+        net_Encdec.load_state_dict(checkpoint['enc-dec-model'])
+        optim_EncDec.load_state_dict(checkpoint['enc-dec-optim'])
+        net_Dis.load_state_dict(checkpoint['discrim-model'])
+        optim_Dis.load_state_dict(checkpoint['discrim-optim'])
+        print("Loaded pretrained checkpoint from ", FLAGS.resume_pretrain)
+        print("output dir :", FLAGS.out_dir)
+        del checkpoint
+    elif FLAGS.resume_identity:
+        start = 1
+        epoch = 0
+        checkpoint = torch.load(FLAGS.resume_identity)
+        net_Encdec.load_state_dict(checkpoint['enc-dec-model'])
+        optim_EncDec.load_state_dict(checkpoint['enc-dec-optim'])
+        net_Dis.load_state_dict(checkpoint['discrim-model'])
+        optim_Dis.load_state_dict(checkpoint['discrim-optim'])
+        net_Necst.load_state_dict(checkpoint['necst'])
+        print("Loaded pretrained checkpoint from ", FLAGS.resume_pretrain)
+        print("output dir :", FLAGS.out_dir)
+        del checkpoint
+    else:
+        start = 1
+        epoch = 0
+        print("output dir :", FLAGS.out_dir)
+
+    # ## Define loss functions ##
+    dis_loss = loss_map[FLAGS.loss]
+    mse_loss = torch.nn.MSELoss()
+
+    # # Pretraining with HiDDeN identity ##
+    if FLAGS.pretrain_iter > 0 and FLAGS.resume_pretrain is None and FLAGS.resume_identity is None and FLAGS.resume is None:
+        for i in range(1, FLAGS.pretrain_iter):
+            ########### training discriminator ###############
+            optim_Dis.zero_grad()
+            images, _ = next(looper)
+            messages = torch.Tensor(np.random.choice([0, 1], (images.shape[0], FLAGS.redundant_length))).to(device)
+            pred_real = net_Dis(images)
+            encoded_images, decoded_messages = net_Encdec(images, messages, net_Necst, identity=True)
+            pred_fake = net_Dis(encoded_images.detach())
+            loss_fake, loss_real = dis_loss(pred_fake, pred_real)
+            loss_D = (loss_real + 0.5 * loss_fake) * 1.0
+            loss_D.backward()
+            optim_Dis.step()
+
+            ########### training Encoder Decoder ###############
+            optim_EncDec.zero_grad()
+            pred_fake = net_Dis(encoded_images)
+            loss_fake = dis_loss(pred_fake)
+            enc_dec_image_loss = mse_loss(encoded_images, images)
+            enc_dec_message_encloss = mse_loss(decoded_messages, messages)
+            loss_ED = 0.15 * loss_fake + 1.0 * enc_dec_image_loss + 5.0 * enc_dec_message_encloss
+            loss_ED.backward()
+            optim_EncDec.step()
+
+            if i == 1 or i % FLAGS.print_every == 0:
+                net_Encdec.eval()
+                net_Dis.eval()
+                with torch.no_grad():
+                    decoded_rounded = decoded_messages.detach().cpu().numpy().round().clip(0, 1)
+                    bitwise_avg_err = (np.sum(np.abs(decoded_rounded - messages.detach().cpu().numpy())) / (
+                                messages.shape[0] * messages.shape[1])).item()
+                    psnr = computePSNRForMultiFrame(images, encoded_images)
+                    print("\n########## Iteration:{} ##########\n".format(i))
+                    print("pnsr                   :", psnr)
+                    print("loss_Discim            :", loss_D.item())
+                    print("loss_Encdec            :", loss_ED.item())
+                    print("encdec_message_encloss :", enc_dec_message_encloss.item())
+                    print("encdec_image_loss      :", enc_dec_image_loss.item())
+                    print("bitwise_avg_err        :", bitwise_avg_err)
+                    print("\n###################################\n")
+
+                net_Encdec.train()
+                net_Dis.train()
+
+        checkpoint = {
+            'enc-dec-model': net_Encdec.state_dict(),
+            'enc-dec-optim': optim_EncDec.state_dict(),
+            'discrim-model': net_Dis.state_dict(),
+            'discrim-optim': optim_Dis.state_dict(),
+            'iter': i
+        }
+        torch.save(checkpoint, FLAGS.out_dir + "checkpoint/" + "pretrain_iter{}.pyt".format(i))
+        print('iter {} Saving pretrain checkpoint done.'.format(i))
+
+    if FLAGS.necst_iter > 0 and FLAGS.resume is None and FLAGS.resume_identity is None:
+        net_Necst.pretrain()
+    net_Necst.eval()
+
+    #### Start Training ####
+    x = torch.ones(32,3,128,128)
+    noise_w = torch.rand_like(x).to(device)
+    for i in range(start, FLAGS.iter):
+
+        ########### training generator ###############
+        images, messages = next(looper)
+        if images.size(0) < FLAGS.batch_size:
+            continue  # 跳过这个不完整的批次
+        redundant_messages = net_Necst.encode(messages).detach()
+        encoded_images = net_Encdec.encoder(images, redundant_messages).detach()
+        adv_images = torch.zeros_like(encoded_images).to(device)
+        delta = torch.zeros(encoded_images.shape).to(encoded_images.device)
+        for step in range(adv_iter):
+            optim_diffusion.zero_grad()
+            x_adv = DiffusionAdv.sdedit( encoded_images+delta,noise_w ,t).detach()
+            x_adv.requires_grad_()
+            with torch.enable_grad():
+                adv_dec_messages = net_Encdec.decoder(x_adv)
+                gen_image_loss = mse_loss(x_adv, encoded_images)
+                gen_message_loss = mse_loss(adv_dec_messages, redundant_messages)
+                loss_G = 15.0 * gen_image_loss - 1.0 * gen_message_loss
+                loss_G.backward()
+                grad_sign = x_adv.grad.data.sign()
+            delta += grad_sign * alpha
+            delta = torch.clamp(delta, -eps, eps)
+            # print('Done')
+            optim_diffusion.step()
+            adv_images = torch.clamp( x_adv + delta, -1, 1)
+
+        ########### training discriminator ###############
+        optim_Dis.zero_grad()
+        pred_real = net_Dis(images)
+        encoded_images = net_Encdec.encoder(images, redundant_messages).detach()
+        redundant_decoded_messages = net_Encdec.decoder(encoded_images)
+        adv_redundant_decoded_messages = net_Encdec.decoder(adv_images)
+        pred_fake = net_Dis(encoded_images.detach())
+        loss_fake, loss_real = dis_loss(pred_fake, pred_real)
+        loss_D = (1.0 * loss_real + 0.5 * loss_fake) * 1.0
+        loss_D.backward()
+        optim_Dis.step()
+
+
+        ########### training Encoder Decoder ###############
+        optim_EncDec.zero_grad()
+        pred_fake = net_Dis(encoded_images)
+        loss_fake = 1.0 * dis_loss(pred_fake)
+        enc_dec_image_loss = mse_loss(encoded_images, images)
+        enc_dec_message_encloss = mse_loss(redundant_decoded_messages, redundant_messages)
+        enc_dec_message_advloss = mse_loss(adv_redundant_decoded_messages, redundant_messages)
+        loss_ED = 0.01 * loss_fake + 1.5 * enc_dec_image_loss + 0.3 * enc_dec_message_encloss + 0.2 * enc_dec_message_advloss
+        loss_ED.backward()
+        optim_EncDec.step()
+
+
+        if i == 1 or i % FLAGS.print_every == 0:
+            net_Encdec.eval()
+            net_Necst.eval()
+
+            net_Dis.eval()
+            with torch.no_grad():
+                decoded_messages = net_Necst.decode(redundant_decoded_messages)
+                decoded_rounded = decoded_messages.detach().cpu().numpy().round().clip(0, 1)
+                bitwise_avg_err = (np.sum(np.abs(decoded_rounded - messages.detach().cpu().numpy())) / (
+                        messages.shape[0] * messages.shape[1])).item()
+                losses_accu = {
+                    'loss_Gen                ': loss_G.item(),
+                    'loss_Discrim            ': loss_D.item(),
+                    'loss_Encdec             ': loss_ED.item(),
+                    'gen_image_loss          ': gen_image_loss.item(),
+                    'gen_message_loss        ': gen_message_loss.item(),
+                    'enc_dec_message_encloss ': enc_dec_message_encloss.item(),
+                    'enc_dec_message_advloss ': enc_dec_message_advloss.item(),
+                    'encdec_image_loss       ': enc_dec_image_loss.item(),
+                    'bitwise_avg_err         ': bitwise_avg_err}
+
+                print("\n########## Epoch:{} Training ##########\n".format(epoch))
+                for key, value in losses_accu.items():
+                    print(key + ":", value)
+                print("\n###################################\n")
+
+                with open(FLAGS.out_dir + "/train.csv", 'a', newline='') as csvfile:
+                    writer = csv.writer(csvfile)
+                    if i == 1:
+                        row_to_write = ['epoch'] + [loss_name.strip() for loss_name in losses_accu.keys()]
+                        writer.writerow(row_to_write)
+                    row_to_write = [epoch] + ['{:.4f}'.format(loss_avg) for loss_avg in losses_accu.values()]
+                    writer.writerow(row_to_write)
+
+            torch.cuda.empty_cache()
+            net_Encdec.train()
+            net_Necst.train()
+            DiffusionAdv.model.train()
+            net_Dis.train()
+
+
+        if i == 1 or i % FLAGS.eval_every == 0 :
+            losses_accu = {
+                'Identity_err': 0.00,
+                'Crop_err': 0.00,
+                'Cropout_err': 0.00,
+                'Dropout_err': 0.00,
+                'Jpeg_err': 0.00,
+                'Resize_err': 0.00,
+                'Gaussian_err': 0.00,
+                'Blur_err': 0.00,
+                'Sat_err': 0.00,
+                'Hue_err': 0.00,
+                'PNSR': 0.00}
+            count = 0
+            net_Encdec.eval()
+            net_Necst.eval()
+            DiffusionAdv.model.eval()
+            net_Dis.eval()
+            with torch.no_grad():
+                for images, _ in validation_loader:
+                    count += 1
+                    images = images.to(device)
+                    messages = torch.Tensor(np.random.choice([0, 1], (images.shape[0], FLAGS.message_length))).to(device)
+                    for noise in noiser.noise_layers:
+                        redundant_messages = net_Necst.encode(messages)
+                        encoded_images = net_Encdec.encoder(images, redundant_messages)
+                        noised_and_cover = noise([encoded_images, images])
+                        noised_images = noised_and_cover[0]
+                        redundant_decoded_messages = net_Encdec.decoder(noised_images)
+                        decoded_messages = net_Necst.decode(redundant_decoded_messages)
+                        decoded_rounded = decoded_messages.detach().cpu().numpy().round().clip(0, 1)
+                        bitwise_avg_err = (np.sum(np.abs(decoded_rounded - messages.detach().cpu().numpy())) / (messages.shape[0] * messages.shape[1])).item()
+
+                        if isinstance(noise, Identity):
+                            losses_accu['Identity_err'] += bitwise_avg_err
+
+
+                        elif isinstance(noise, Crop):
+                            losses_accu['Crop_err'] += bitwise_avg_err
+
+                        elif isinstance(noise, Cropout):
+                            losses_accu['Cropout_err'] += bitwise_avg_err
+
+                        elif isinstance(noise, Dropout):
+                            losses_accu['Dropout_err'] += bitwise_avg_err
+
+                        elif isinstance(noise, JPEG):
+                            losses_accu['Jpeg_err'] += bitwise_avg_err
+
+                        elif isinstance(noise, Resize):
+                            losses_accu['Resize_err'] += bitwise_avg_err
+
+                        elif isinstance(noise, Hue):
+                            losses_accu['Hue_err'] += bitwise_avg_err
+
+                        elif isinstance(noise, Blur):
+                            losses_accu['Blur_err'] += bitwise_avg_err
+
+                        elif isinstance(noise, Gaussian_Noise):
+                            losses_accu['Gaussian_err'] += bitwise_avg_err
+
+                        elif isinstance(noise, Sat):
+                            losses_accu['Sat_err'] += bitwise_avg_err
+
+            losses_accu['Identity_err'] /= count
+            losses_accu['Crop_err'] /= count
+            losses_accu['Cropout_err'] /= count
+            losses_accu['Dropout_err'] /= count
+            losses_accu['Jpeg_err'] /= count
+            losses_accu['Resize_err'] /= count
+            losses_accu['Hue_err'] /= count
+            losses_accu['Blur_err'] /= count
+            losses_accu['Gaussian_err'] /= count
+            losses_accu['Sat_err'] /= count
+
+            encoded_images = net_Encdec.encoder(images, redundant_messages)
+            losses_accu['PNSR'] = computePSNRForMultiFrame(images, encoded_images)
+            adv_images = (encoded_images)
+
+            utils.save_images(images.cpu()[:8, :, :, :],
+                              encoded_images[:8, :, :, :].cpu(),
+                              epoch,
+                              os.path.join(FLAGS.out_dir, 'images'), resize_to=(128, 128), imgtype="enc")
+
+            utils.save_images(images.cpu()[:8, :, :, :],
+                              adv_images[:8, :, :, :].cpu(),
+                              epoch,
+                              os.path.join(FLAGS.out_dir, 'images'), resize_to=(128, 128), imgtype="adv")
+
+            print("\n########## Epoch:{} Validation ##########\n".format(epoch))
+            print("Identity_err     :", round(losses_accu['Identity_err'], 6))
+            print("Crop_err         :", round(losses_accu['Crop_err'], 6))
+            print("Cropout_err      :", round(losses_accu['Cropout_err'], 6))
+            print("Dropout_err      :", round(losses_accu['Dropout_err'], 6))
+            print("Jpeg_err         :", round(losses_accu['Jpeg_err'], 6))
+            print("Resize_err       :", round(losses_accu['Resize_err'], 6))
+            print("Gaussian_err     :", round(losses_accu['Gaussian_err'], 6))
+            print("Blur_err         :", round(losses_accu['Blur_err'], 6))
+            print("Sat_err          :", round(losses_accu['Sat_err'], 6))
+            print("Hue_err          :", round(losses_accu['Hue_err'], 6))
+            print("PNSR             :", round(losses_accu['PNSR'], 6))
+
+            print("Count            :", count)
+            print("\n###################################\n")
+
+            with open(FLAGS.out_dir + "/validation.csv", 'a', newline='') as csvfile:
+                writer = csv.writer(csvfile)
+                if i == 1:
+                    row_to_write = ['epoch'] + [loss_name.strip() for loss_name in losses_accu.keys()]
+                    writer.writerow(row_to_write)
+                row_to_write = [epoch] + ['{:.4f}'.format(loss_avg) for loss_avg in losses_accu.values()]
+                writer.writerow(row_to_write)
+
+            epoch += 1
+            del losses_accu
+            gc.collect()
+            torch.cuda.empty_cache()
+            net_Encdec.train()
+            net_Necst.train()
+            DiffusionAdv.model.train()
+            net_Dis.train()
+
+        if i == 1 or i % FLAGS.save_every == 0:
+            ## saving checkpoint ##
+            checkpoint = {
+                'enc-dec-model': net_Encdec.state_dict(),
+                'enc-dec-optim': optim_EncDec.state_dict(),
+                'discrim-model': net_Dis.state_dict(),
+                'discrim-optim': optim_Dis.state_dict(),
+                'diffusion_model': DiffusionAdv.model.state_dict(),
+                'diffusion_optim': optim_diffusion.state_dict(),
+                'necst': net_Necst.state_dict(),
+                'iter': i,
+                'epoch': epoch - 1
+            }
+            torch.save(checkpoint, FLAGS.out_dir + "checkpoint/" + "epoch{}.pyt".format(epoch - 1))
+            print('Epoch {} Saving checkpoint done.'.format(epoch - 1))
+            del checkpoint
+            gc.collect()
+
+def main(argv):
+    # utils.set_seed(FLAGS.seed)
+
+    if not os.path.exists(FLAGS.out_dir):
+        os.mkdir(FLAGS.out_dir)
+    run = 0
+    while os.path.exists(FLAGS.out_dir + FLAGS.name + str(run) + "/"):
+        run += 1
+    FLAGS.out_dir = FLAGS.out_dir + FLAGS.name + str(run) + "/"
+    os.mkdir(FLAGS.out_dir)
+    os.mkdir(FLAGS.out_dir + "images")
+    os.mkdir(FLAGS.out_dir + "checkpoint")
+    train()
+
+
+if __name__ == '__main__':
+    try:
+        app.run(main)
+    except SystemExit:
+        pass
+
+# # Command ##
+# # train from scratch (not pretraining )---> python train.py  --batch_size 32 --dataset /flickr --pretrain_iter 0
+# # train from scratch (pretraining)     ---> python train.py  --batch_size 32 --dataset /flickr --pretrain_iter 5000
+# # load pretrain checkpoint ##          ---> python train.py  --batch_size 32 --resume_pretrain /checkpoint/pretrain500.pyt
+# # load train checkpoint ##             ---> python train.py  --batch_size 32 --resume /checkpoint/train500.pyt --> auto skip necst pretraining
+
